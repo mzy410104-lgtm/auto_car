@@ -26,6 +26,7 @@
 #include "string.h"
 #include "math.h"
 #include "encoder.h"
+#include "speed_pi.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -35,7 +36,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ESC_STOP_PULSE_US       1500U
+#define ESC_STOP_PULSE_US       SPEED_PI_NEUTRAL_US
 #define SERVO_CENTER_PULSE_US   1500U
 #define ESC_MIN_PULSE_US        1300U
 #define ESC_MAX_PULSE_US        1700U
@@ -43,6 +44,8 @@
 #define SERVO_MAX_PULSE_US      2000U
 #define MAX_STEP_PULSE_US       50U
 #define BENCH_TIMEOUT_MS        3000U
+#define SPEED_ENTRY_WHEEL_MPS   0.02f
+#define PERIODIC_I2C_TIMEOUT_MS 20U
 
 #define BNO055_I2C_ADDRESS_7BIT  0x28U
 #define BNO055_CHIP_ID_REGISTER  0x00U
@@ -92,6 +95,7 @@ static uint8_t uart_rx_byte = 0U;
 static uint8_t uart_line_buffer[32];
 static volatile uint8_t uart_line_length = 0U;
 static volatile uint8_t uart_line_ready = 0U;
+static uint8_t uart_discard_line = 0U;
 static uint32_t last_led_tick = 0U;
 
 static volatile uint8_t stop_requested = 0U;
@@ -100,6 +104,7 @@ static uint32_t last_bench_command_tick = 0U;
 static uint16_t current_esc_us = ESC_STOP_PULSE_US;
 static uint16_t current_servo_us = SERVO_CENTER_PULSE_US;
 static uint8_t imu_stream_enabled = 1U;
+static SpeedPI speed_pi;
 
 static uint32_t last_imu_tick = 0U;
 
@@ -161,7 +166,7 @@ static void BNO055_PrintDiagnostics(void)
             I2C_MEMADD_SIZE_8BIT,
             system_data,
             2U,
-            100U) != HAL_OK)
+            PERIODIC_I2C_TIMEOUT_MS) != HAL_OK)
     {
         (void)HAL_UART_Transmit(
             &huart2,
@@ -178,7 +183,7 @@ static void BNO055_PrintDiagnostics(void)
             I2C_MEMADD_SIZE_8BIT,
             &operation_mode,
             1U,
-            100U) != HAL_OK)
+            PERIODIC_I2C_TIMEOUT_MS) != HAL_OK)
     {
         (void)HAL_UART_Transmit(
             &huart2,
@@ -425,7 +430,7 @@ static void BNO055_PrintEuler(void)
             I2C_MEMADD_SIZE_8BIT,
             data,
             6U,
-            100U) != HAL_OK)
+            PERIODIC_I2C_TIMEOUT_MS) != HAL_OK)
     {
         (void)HAL_UART_Transmit(
             &huart2,
@@ -496,20 +501,38 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         {
             if (uart_rx_byte == (uint8_t)'\n')
             {
-                uart_line_ready = 1U;
+                if (uart_discard_line != 0U)
+                {
+                    uart_line_length = 0U;
+                    uart_discard_line = 0U;
+                }
+                else
+                {
+                    uart_line_ready = 1U;
+                }
             }
-            else if (uart_rx_byte != (uint8_t)'\r')
+            else if (uart_rx_byte != (uint8_t)'\r' && uart_discard_line == 0U)
             {
-                if (uart_line_length < (uint8_t)sizeof(uart_line_buffer))
+                if (uart_rx_byte != 0U &&
+                    uart_line_length < (uint8_t)(sizeof(uart_line_buffer) - 1U))
                 {
                     uart_line_buffer[uart_line_length] = uart_rx_byte;
                     uart_line_length++;
                 }
                 else
                 {
-                    uart_line_length = 0U;
+                    uart_discard_line = 1U;
                 }
             }
+        }
+        else if (uart_rx_byte == (uint8_t)'\n')
+        {
+            uart_discard_line = 0U;
+        }
+        else
+        {
+            /* A line partly received while the previous reply is pending is unusable. */
+            uart_discard_line = 1U;
         }
 
         if (HAL_UART_Receive_IT(&huart2, &uart_rx_byte, 1U) != HAL_OK)
@@ -540,7 +563,7 @@ static void BNO055_PrintCalibration(void)
             I2C_MEMADD_SIZE_8BIT,
             &calib_status,
             1U,
-            100U) != HAL_OK)
+            PERIODIC_I2C_TIMEOUT_MS) != HAL_OK)
     {
         (void)HAL_UART_Transmit(
             &huart2,
@@ -589,6 +612,7 @@ static void UART_SendString(const char *str)
 
 static void Bench_SetSafeNeutral(void)
 {
+    SpeedPI_Stop(&speed_pi);
     current_esc_us = ESC_STOP_PULSE_US;
     current_servo_us = SERVO_CENTER_PULSE_US;
     bench_command_active = 0U;
@@ -608,12 +632,109 @@ static void Bench_PrintStatus(void)
         (unsigned int)current_esc_us,
         (unsigned int)current_servo_us,
         (unsigned int)imu_stream_enabled,
-        (unsigned int)BENCH_TIMEOUT_MS);
+        (unsigned int)(speed_pi.target_mmps != 0U ?
+                       SPEED_PI_COMMAND_TIMEOUT_MS : BENCH_TIMEOUT_MS));
 
     if ((len > 0) && (len < (int)sizeof(message)))
     {
         (void)HAL_UART_Transmit(&huart2, (uint8_t *)message, (uint16_t)len, 100U);
     }
+}
+
+static void Bench_PrintSpeedStatus(void)
+{
+    char message[140];
+    int len = snprintf(
+        message, sizeof(message),
+        "SPEED MODE=%s TARGET_MMPS=%u MEASURED_MMPS=%ld ESC_US=%u KP_MILLI=%u KI_MILLI=%u FAULT=%s\r\n",
+        speed_pi.target_mmps != 0U ? "ACTIVE" : "OFF",
+        (unsigned int)speed_pi.target_mmps,
+        (long)speed_pi.measured_mmps,
+        (unsigned int)current_esc_us,
+        (unsigned int)speed_pi.kp_milli,
+        (unsigned int)speed_pi.ki_milli,
+        SpeedPI_FaultName(speed_pi.fault));
+
+    if (len > 0 && len < (int)sizeof(message))
+        UART_SendString(message);
+}
+
+static void Bench_SetSpeedTarget(const char *arg)
+{
+    char *end;
+    long target = strtol(arg, &end, 10);
+    uint32_t now = HAL_GetTick();
+
+    if (end == arg || *end != '\0' || target < 0L ||
+        (target != 0L && (target < (long)SPEED_PI_MIN_MMPS ||
+                          target > (long)SPEED_PI_MAX_MMPS)))
+    {
+        UART_SendString("ERR SPEED RANGE 0 OR 100..200 mm/s\r\n");
+        return;
+    }
+    if (target == 0L)
+    {
+        Bench_SetSafeNeutral();
+        Bench_PrintSpeedStatus();
+        return;
+    }
+    if (bench_command_active == 0U)
+    {
+        UART_SendString("ERR NOT ARMED\r\n");
+        return;
+    }
+    if (speed_pi.target_mmps == 0U)
+    {
+        if (current_esc_us != ESC_STOP_PULSE_US || current_servo_us != SERVO_CENTER_PULSE_US)
+        {
+            UART_SendString("ERR CENTER FIRST\r\n");
+            return;
+        }
+        /* Both timers must have delivered a recent sample with the vehicle stopped. */
+        if (now - encoder_left.previous_time >= SPEED_PI_SAMPLE_TIMEOUT_MS ||
+            now - encoder_right.previous_time >= SPEED_PI_SAMPLE_TIMEOUT_MS ||
+            !(fabsf(encoder_left.speed_mps) <= SPEED_ENTRY_WHEEL_MPS &&
+              fabsf(encoder_right.speed_mps) <= SPEED_ENTRY_WHEEL_MPS))
+        {
+            UART_SendString("ERR SPEED NEEDS FRESH STATIONARY ENCODERS\r\n");
+            return;
+        }
+    }
+    if (!SpeedPI_SetTarget(&speed_pi, (uint16_t)target, now))
+    {
+        Bench_SetSafeNeutral();
+        UART_SendString("ERR SPEED FAULT; CHECK SPEED? AND REARM\r\n");
+        return;
+    }
+    Bench_PrintSpeedStatus();
+}
+
+static void Bench_SetSpeedGains(const char *arg)
+{
+    char *separator;
+    char *end;
+    long kp = strtol(arg, &separator, 10);
+    long ki;
+
+    if (bench_command_active != 0U)
+    {
+        UART_SendString("ERR DISARM BEFORE SPEED_GAINS\r\n");
+        return;
+    }
+    if (separator == arg || *separator != ' ')
+    {
+        UART_SendString("ERR SPEED_GAINS FORMAT: KP_MILLI KI_MILLI\r\n");
+        return;
+    }
+    ki = strtol(separator, &end, 10);
+    if (end == separator || *end != '\0' || kp < 0L || ki < 0L ||
+        kp > (long)SPEED_PI_MAX_GAIN_MILLI || ki > (long)SPEED_PI_MAX_GAIN_MILLI ||
+        !SpeedPI_SetGains(&speed_pi, (uint16_t)kp, (uint16_t)ki))
+    {
+        UART_SendString("ERR SPEED_GAINS USE 0..1000; NOT BOTH ZERO\r\n");
+        return;
+    }
+    Bench_PrintSpeedStatus();
 }
 
 static void Odometry_Update(void)
@@ -677,9 +798,13 @@ static void Bench_PrintHelp(void)
         "STOP            same as CENTER; always accepted\r\n"
         "STATUS           print current state\r\n"
         "ODOM             print wheel speeds and odometry\r\n"
+        "SPEED <100..200> forward mm/s; resend within 500 ms\r\n"
+        "SPEED 0          neutral and disarm\r\n"
+        "SPEED?           speed mode, gains and fault\r\n"
+        "SPEED_GAINS KP KI  set x1000 gains while disarmed\r\n"
         "STREAM ON|OFF    enable or mute IMU messages\r\n"
         "HELP             print this list\r\n"
-        "Timeout: outputs return to 1500 us after 3000 ms.\r\n");
+        "Manual PWM timeout: 3000 ms. Speed mode timeout: 500 ms.\r\n");
 }
 
 static void Bench_ProcessCommand(void)
@@ -693,6 +818,8 @@ static void Bench_ProcessCommand(void)
     }
     memcpy(cmd, (const void *)uart_line_buffer, len);
     cmd[len] = '\0';
+    uart_line_length = 0U;
+    uart_line_ready = 0U;
 
     if (strcmp(cmd, "PING") == 0)
     {
@@ -714,6 +841,18 @@ static void Bench_ProcessCommand(void)
     {
         Bench_PrintOdometry();
     }
+    else if (strcmp(cmd, "SPEED?") == 0)
+    {
+        Bench_PrintSpeedStatus();
+    }
+    else if (strncmp(cmd, "SPEED ", 6U) == 0)
+    {
+        Bench_SetSpeedTarget(&cmd[6]);
+    }
+    else if (strncmp(cmd, "SPEED_GAINS ", 12U) == 0)
+    {
+        Bench_SetSpeedGains(&cmd[12]);
+    }
     else if ((strcmp(cmd, "STOP") == 0) || (strcmp(cmd, "CENTER") == 0))
     {
         Bench_SetSafeNeutral();
@@ -731,13 +870,18 @@ static void Bench_ProcessCommand(void)
     }
     else if (strcmp(cmd, "ARM") == 0)
     {
-        if ((current_esc_us != ESC_STOP_PULSE_US) ||
+        if (speed_pi.target_mmps != 0U)
+        {
+            UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
+        }
+        else if ((current_esc_us != ESC_STOP_PULSE_US) ||
             (current_servo_us != SERVO_CENTER_PULSE_US))
         {
             UART_SendString("ERR CENTER FIRST\r\n");
         }
         else
         {
+            speed_pi.fault = SPEED_PI_OK;
             bench_command_active = 1U;
             last_bench_command_tick = HAL_GetTick();
             UART_SendString("OK ARMED FOR 3000 ms\r\n");
@@ -749,7 +893,11 @@ static void Bench_ProcessCommand(void)
         long target = strtol(&cmd[4], &endptr, 10);
         long diff;
 
-        if (bench_command_active == 0U)
+        if (speed_pi.target_mmps != 0U)
+        {
+            UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
+        }
+        else if (bench_command_active == 0U)
         {
             UART_SendString("ERR NOT ARMED\r\n");
         }
@@ -785,7 +933,11 @@ static void Bench_ProcessCommand(void)
         long target = strtol(&cmd[6], &endptr, 10);
         long diff;
 
-        if (bench_command_active == 0U)
+        if (speed_pi.target_mmps != 0U)
+        {
+            UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
+        }
+        else if (bench_command_active == 0U)
         {
             UART_SendString("ERR NOT ARMED\r\n");
         }
@@ -858,6 +1010,7 @@ int main(void)
   MX_TIM1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
+  SpeedPI_Init(&speed_pi);
   if (Encoder_Start(&encoder_left, &htim2, -1) != HAL_OK)
   {
     Error_Handler();
@@ -904,18 +1057,58 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    Encoder_Update(&encoder_left);
-    Encoder_Update(&encoder_right);
-    Odometry_Update();
+    uint32_t now = HAL_GetTick();
+    bool left_updated = Encoder_Update(&encoder_left, now);
+    bool right_updated = Encoder_Update(&encoder_right, now);
+
+    if (left_updated || right_updated)
+        Odometry_Update();
+
 		if (stop_requested != 0U)
 		{
 			Bench_SetSafeNeutral();
 			stop_requested = 0U;
+			uart_line_length = 0U;
+			uart_line_ready = 0U;
 		}
-		else if ((bench_command_active != 0U) &&
-         ((HAL_GetTick() - last_bench_command_tick) >= BENCH_TIMEOUT_MS))
+		else if (speed_pi.target_mmps != 0U)
+		{
+			if (left_updated && right_updated)
+			{
+				SpeedPI_Step(&speed_pi, now, encoder_left.speed_mps * 1000.0f,
+				             encoder_right.speed_mps * 1000.0f);
+			}
+			else
+			{
+				SpeedPI_CheckTimeouts(&speed_pi, now);
+			}
+			if (speed_pi.fault != SPEED_PI_OK)
+			{
+				Bench_SetSafeNeutral();
+			}
+		}
+		else if (bench_command_active != 0U &&
+		         now - last_bench_command_tick >= BENCH_TIMEOUT_MS)
 		{
 			Bench_SetSafeNeutral();
+		}
+
+		if (uart_line_ready != 0U)
+		{
+			Bench_ProcessCommand();
+		}
+		if (speed_pi.target_mmps != 0U && stop_requested == 0U)
+		{
+			SpeedPI_CheckTimeouts(&speed_pi, HAL_GetTick());
+			if (speed_pi.fault != SPEED_PI_OK)
+			{
+				Bench_SetSafeNeutral();
+			}
+			else if (current_esc_us != speed_pi.pwm_us)
+			{
+				current_esc_us = speed_pi.pwm_us;
+				__HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, current_esc_us);
+			}
 		}
 
 		if ((HAL_GetTick() - last_led_tick) >= 500U)
@@ -938,12 +1131,6 @@ int main(void)
 			BNO055_PrintDiagnostics();
 		}
 
-		if (uart_line_ready != 0U)
-		{
-			Bench_ProcessCommand();
-			uart_line_length = 0U;
-			uart_line_ready = 0U;
-		}
   }
   /* USER CODE END 3 */
 }
@@ -1267,6 +1454,14 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
+  if (htim4.Instance == TIM4)
+  {
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, ESC_STOP_PULSE_US);
+  }
+  if (htim3.Instance == TIM3)
+  {
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, SERVO_CENTER_PULSE_US);
+  }
   while (1)
   {
   }

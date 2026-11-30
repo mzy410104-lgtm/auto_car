@@ -433,6 +433,11 @@
               <FilePath>../Core/Src/encoder.c</FilePath>
             </File>
             <File>
+              <FileName>speed_pi.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Core/Src/speed_pi.c</FilePath>
+            </File>
+            <File>
               <FileName>stm32f1xx_it.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/stm32f1xx_it.c</FilePath>

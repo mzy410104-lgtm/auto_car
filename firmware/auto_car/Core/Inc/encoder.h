@@ -2,6 +2,7 @@
 #define INC_ENCODER_H_
 
 #include "main.h"
+#include <stdbool.h>
 #include <stdint.h>
 
 typedef struct
@@ -24,6 +25,7 @@ extern Encoder_Data encoder_right;
 HAL_StatusTypeDef Encoder_Start(Encoder_Data *enc,
                                 TIM_HandleTypeDef *htim,
                                 int8_t forward_sign);
-void Encoder_Update(Encoder_Data *enc);
+/* Returns true when a new speed sample was calculated. */
+bool Encoder_Update(Encoder_Data *enc, uint32_t now_ms);
 
 #endif

@@ -39,9 +39,8 @@ HAL_StatusTypeDef Encoder_Start(Encoder_Data *enc,
     return HAL_OK;
 }
 
-void Encoder_Update(Encoder_Data *enc)
+bool Encoder_Update(Encoder_Data *enc, uint32_t now_ms)
 {
-    uint32_t now;
     uint32_t dt_ms;
     uint16_t current_count;
     uint16_t diff;
@@ -49,12 +48,11 @@ void Encoder_Update(Encoder_Data *enc)
     float displacement;
 
     if (enc == NULL || enc->htim == NULL)
-        return;
+        return false;
 
-    now = HAL_GetTick();
-    dt_ms = now - enc->previous_time;
+    dt_ms = now_ms - enc->previous_time;
     if (dt_ms < SAMPLE_MS)
-        return;
+        return false;
 
     current_count = (uint16_t)__HAL_TIM_GET_COUNTER(enc->htim);
     diff = (uint16_t)(current_count - enc->previous_count);
@@ -68,5 +66,6 @@ void Encoder_Update(Encoder_Data *enc)
     enc->speed_kmh = enc->speed_mps * 3.6f;
     enc->distance_m += displacement;
     enc->previous_count = current_count;
-    enc->previous_time = now;
+    enc->previous_time = now_ms;
+    return true;
 }
