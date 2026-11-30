@@ -26,7 +26,7 @@
 #include "string.h"
 #include "math.h"
 #include "encoder.h"
-#include "speed_pi.h"
+#include "speed_pid.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -36,7 +36,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ESC_STOP_PULSE_US       SPEED_PI_NEUTRAL_US
+#define ESC_STOP_PULSE_US       SPEED_PID_NEUTRAL_US
 #define SERVO_CENTER_PULSE_US   1500U
 #define ESC_MIN_PULSE_US        1300U
 #define ESC_MAX_PULSE_US        1700U
@@ -104,7 +104,7 @@ static uint32_t last_bench_command_tick = 0U;
 static uint16_t current_esc_us = ESC_STOP_PULSE_US;
 static uint16_t current_servo_us = SERVO_CENTER_PULSE_US;
 static uint8_t imu_stream_enabled = 1U;
-static SpeedPI speed_pi;
+static SpeedPID speed_pid;
 
 static uint32_t last_imu_tick = 0U;
 
@@ -612,7 +612,7 @@ static void UART_SendString(const char *str)
 
 static void Bench_SetSafeNeutral(void)
 {
-    SpeedPI_Stop(&speed_pi);
+    SpeedPID_Stop(&speed_pid);
     current_esc_us = ESC_STOP_PULSE_US;
     current_servo_us = SERVO_CENTER_PULSE_US;
     bench_command_active = 0U;
@@ -632,8 +632,8 @@ static void Bench_PrintStatus(void)
         (unsigned int)current_esc_us,
         (unsigned int)current_servo_us,
         (unsigned int)imu_stream_enabled,
-        (unsigned int)(speed_pi.target_mmps != 0U ?
-                       SPEED_PI_COMMAND_TIMEOUT_MS : BENCH_TIMEOUT_MS));
+        (unsigned int)(speed_pid.target_mmps != 0U ?
+                       SPEED_PID_COMMAND_TIMEOUT_MS : BENCH_TIMEOUT_MS));
 
     if ((len > 0) && (len < (int)sizeof(message)))
     {
@@ -643,17 +643,22 @@ static void Bench_PrintStatus(void)
 
 static void Bench_PrintSpeedStatus(void)
 {
-    char message[140];
+    char message[192];
     int len = snprintf(
         message, sizeof(message),
-        "SPEED MODE=%s TARGET_MMPS=%u MEASURED_MMPS=%ld ESC_US=%u KP_MILLI=%u KI_MILLI=%u FAULT=%s\r\n",
-        speed_pi.target_mmps != 0U ? "ACTIVE" : "OFF",
-        (unsigned int)speed_pi.target_mmps,
-        (long)speed_pi.measured_mmps,
+        "SPEED MODE=%s TARGET_MMPS=%u MEASURED_MMPS=%ld ESC_US=%u KP_MILLI=%u KI_MILLI=%u "
+        "FAULT=%s KD_MILLI=%u P_US=%ld I_US=%ld D_US=%ld\r\n",
+        speed_pid.target_mmps != 0U ? "ACTIVE" : "OFF",
+        (unsigned int)speed_pid.target_mmps,
+        (long)speed_pid.measured_mmps,
         (unsigned int)current_esc_us,
-        (unsigned int)speed_pi.kp_milli,
-        (unsigned int)speed_pi.ki_milli,
-        SpeedPI_FaultName(speed_pi.fault));
+        (unsigned int)speed_pid.kp_milli,
+        (unsigned int)speed_pid.ki_milli,
+        SpeedPID_FaultName(speed_pid.fault),
+        (unsigned int)speed_pid.kd_milli,
+        (long)speed_pid.proportional_us,
+        (long)speed_pid.integral_us,
+        (long)speed_pid.derivative_us);
 
     if (len > 0 && len < (int)sizeof(message))
         UART_SendString(message);
@@ -666,8 +671,8 @@ static void Bench_SetSpeedTarget(const char *arg)
     uint32_t now = HAL_GetTick();
 
     if (end == arg || *end != '\0' || target < 0L ||
-        (target != 0L && (target < (long)SPEED_PI_MIN_MMPS ||
-                          target > (long)SPEED_PI_MAX_MMPS)))
+        (target != 0L && (target < (long)SPEED_PID_MIN_MMPS ||
+                          target > (long)SPEED_PID_MAX_MMPS)))
     {
         UART_SendString("ERR SPEED RANGE 0 OR 100..200 mm/s\r\n");
         return;
@@ -683,7 +688,7 @@ static void Bench_SetSpeedTarget(const char *arg)
         UART_SendString("ERR NOT ARMED\r\n");
         return;
     }
-    if (speed_pi.target_mmps == 0U)
+    if (speed_pid.target_mmps == 0U)
     {
         if (current_esc_us != ESC_STOP_PULSE_US || current_servo_us != SERVO_CENTER_PULSE_US)
         {
@@ -691,8 +696,8 @@ static void Bench_SetSpeedTarget(const char *arg)
             return;
         }
         /* Both timers must have delivered a recent sample with the vehicle stopped. */
-        if (now - encoder_left.previous_time >= SPEED_PI_SAMPLE_TIMEOUT_MS ||
-            now - encoder_right.previous_time >= SPEED_PI_SAMPLE_TIMEOUT_MS ||
+        if (now - encoder_left.previous_time >= SPEED_PID_SAMPLE_TIMEOUT_MS ||
+            now - encoder_right.previous_time >= SPEED_PID_SAMPLE_TIMEOUT_MS ||
             !(fabsf(encoder_left.speed_mps) <= SPEED_ENTRY_WHEEL_MPS &&
               fabsf(encoder_right.speed_mps) <= SPEED_ENTRY_WHEEL_MPS))
         {
@@ -700,7 +705,7 @@ static void Bench_SetSpeedTarget(const char *arg)
             return;
         }
     }
-    if (!SpeedPI_SetTarget(&speed_pi, (uint16_t)target, now))
+    if (!SpeedPID_SetTarget(&speed_pid, (uint16_t)target, now))
     {
         Bench_SetSafeNeutral();
         UART_SendString("ERR SPEED FAULT; CHECK SPEED? AND REARM\r\n");
@@ -709,29 +714,35 @@ static void Bench_SetSpeedTarget(const char *arg)
     Bench_PrintSpeedStatus();
 }
 
+static bool Bench_ReadGain(const char **arg, uint16_t *gain)
+{
+    char *end;
+    long value = strtol(*arg, &end, 10);
+    if (end == *arg || value < 0L || value > (long)SPEED_PID_MAX_GAIN_MILLI)
+        return false;
+    *arg = end;
+    *gain = (uint16_t)value;
+    return true;
+}
+
 static void Bench_SetSpeedGains(const char *arg)
 {
-    char *separator;
-    char *end;
-    long kp = strtol(arg, &separator, 10);
-    long ki;
+    uint16_t kp, ki, kd = 0U;
 
     if (bench_command_active != 0U)
     {
         UART_SendString("ERR DISARM BEFORE SPEED_GAINS\r\n");
         return;
     }
-    if (separator == arg || *separator != ' ')
+    if (!Bench_ReadGain(&arg, &kp) || *arg != ' ' || !Bench_ReadGain(&arg, &ki) ||
+        (*arg == ' ' && !Bench_ReadGain(&arg, &kd)) || *arg != '\0')
     {
-        UART_SendString("ERR SPEED_GAINS FORMAT: KP_MILLI KI_MILLI\r\n");
+        UART_SendString("ERR SPEED_GAINS KP KI [KD]; EACH 0..1000\r\n");
         return;
     }
-    ki = strtol(separator, &end, 10);
-    if (end == separator || *end != '\0' || kp < 0L || ki < 0L ||
-        kp > (long)SPEED_PI_MAX_GAIN_MILLI || ki > (long)SPEED_PI_MAX_GAIN_MILLI ||
-        !SpeedPI_SetGains(&speed_pi, (uint16_t)kp, (uint16_t)ki))
+    if (!SpeedPID_SetGains(&speed_pid, kp, ki, kd))
     {
-        UART_SendString("ERR SPEED_GAINS USE 0..1000; NOT BOTH ZERO\r\n");
+        UART_SendString("ERR SPEED_GAINS KP OR KI MUST BE POSITIVE\r\n");
         return;
     }
     Bench_PrintSpeedStatus();
@@ -801,7 +812,7 @@ static void Bench_PrintHelp(void)
         "SPEED <100..200> forward mm/s; resend within 500 ms\r\n"
         "SPEED 0          neutral and disarm\r\n"
         "SPEED?           speed mode, gains and fault\r\n"
-        "SPEED_GAINS KP KI  set x1000 gains while disarmed\r\n"
+        "SPEED_GAINS KP KI [KD]  set x1000 gains while disarmed\r\n"
         "STREAM ON|OFF    enable or mute IMU messages\r\n"
         "HELP             print this list\r\n"
         "Manual PWM timeout: 3000 ms. Speed mode timeout: 500 ms.\r\n");
@@ -870,7 +881,7 @@ static void Bench_ProcessCommand(void)
     }
     else if (strcmp(cmd, "ARM") == 0)
     {
-        if (speed_pi.target_mmps != 0U)
+        if (speed_pid.target_mmps != 0U)
         {
             UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
         }
@@ -881,7 +892,7 @@ static void Bench_ProcessCommand(void)
         }
         else
         {
-            speed_pi.fault = SPEED_PI_OK;
+            speed_pid.fault = SPEED_PID_OK;
             bench_command_active = 1U;
             last_bench_command_tick = HAL_GetTick();
             UART_SendString("OK ARMED FOR 3000 ms\r\n");
@@ -893,7 +904,7 @@ static void Bench_ProcessCommand(void)
         long target = strtol(&cmd[4], &endptr, 10);
         long diff;
 
-        if (speed_pi.target_mmps != 0U)
+        if (speed_pid.target_mmps != 0U)
         {
             UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
         }
@@ -933,7 +944,7 @@ static void Bench_ProcessCommand(void)
         long target = strtol(&cmd[6], &endptr, 10);
         long diff;
 
-        if (speed_pi.target_mmps != 0U)
+        if (speed_pid.target_mmps != 0U)
         {
             UART_SendString("ERR SPEED ACTIVE; SEND STOP\r\n");
         }
@@ -1010,7 +1021,7 @@ int main(void)
   MX_TIM1_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-  SpeedPI_Init(&speed_pi);
+  SpeedPID_Init(&speed_pid);
   if (Encoder_Start(&encoder_left, &htim2, -1) != HAL_OK)
   {
     Error_Handler();
@@ -1071,18 +1082,18 @@ int main(void)
 			uart_line_length = 0U;
 			uart_line_ready = 0U;
 		}
-		else if (speed_pi.target_mmps != 0U)
+		else if (speed_pid.target_mmps != 0U)
 		{
 			if (left_updated && right_updated)
 			{
-				SpeedPI_Step(&speed_pi, now, encoder_left.speed_mps * 1000.0f,
+				SpeedPID_Step(&speed_pid, now, encoder_left.speed_mps * 1000.0f,
 				             encoder_right.speed_mps * 1000.0f);
 			}
 			else
 			{
-				SpeedPI_CheckTimeouts(&speed_pi, now);
+				SpeedPID_CheckTimeouts(&speed_pid, now);
 			}
-			if (speed_pi.fault != SPEED_PI_OK)
+			if (speed_pid.fault != SPEED_PID_OK)
 			{
 				Bench_SetSafeNeutral();
 			}
@@ -1097,16 +1108,16 @@ int main(void)
 		{
 			Bench_ProcessCommand();
 		}
-		if (speed_pi.target_mmps != 0U && stop_requested == 0U)
+		if (speed_pid.target_mmps != 0U && stop_requested == 0U)
 		{
-			SpeedPI_CheckTimeouts(&speed_pi, HAL_GetTick());
-			if (speed_pi.fault != SPEED_PI_OK)
+			SpeedPID_CheckTimeouts(&speed_pid, HAL_GetTick());
+			if (speed_pid.fault != SPEED_PID_OK)
 			{
 				Bench_SetSafeNeutral();
 			}
-			else if (current_esc_us != speed_pi.pwm_us)
+			else if (current_esc_us != speed_pid.pwm_us)
 			{
-				current_esc_us = speed_pi.pwm_us;
+				current_esc_us = speed_pid.pwm_us;
 				__HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, current_esc_us);
 			}
 		}
